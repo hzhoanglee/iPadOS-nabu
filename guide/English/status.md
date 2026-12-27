@@ -69,7 +69,7 @@ iPadOS 18.6.2 (`22G100`) on the Xiaomi Pad 5. ✅ works · ⚠️ works in part 
 | On-screen keyboard | ✅ | Shows whenever no keyboard cover is attached |
 | Pogo-pin keyboard cover | ✅ | `xiaomi_kb`; Caps Lock LED awaiting verification |
 | External BT / USB keyboards & mice | ✅ | USB keyboards through hubs, consumer keys, re-plug recovery; mice untested |
-| Smart Pen / Apple Pencil | ❌ | |
+| Smart Pen as an Apple Pencil | ⚠️ | Pens of the WGP protocol, pressure and tilt. The second generation Smart Pen needs the [pen firmware](../../Documentation/drivers.md) |
 
 ### 🔊 Audio & Video
 | Feature | | Notes |

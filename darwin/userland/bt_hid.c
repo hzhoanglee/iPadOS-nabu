@@ -3,8 +3,12 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <mach/mach_time.h>
+#include <notify.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -50,6 +54,10 @@ extern IOHIDEventRef IOHIDEventCreateKeyboardEvent(CFAllocatorRef allocator, uin
     uint32_t usagePage, uint32_t usage, Boolean down, uint32_t options);
 extern IOHIDEventRef IOHIDEventCreateRelativePointerEvent(CFAllocatorRef allocator, uint64_t timeStamp,
     double x, double y, double z, uint32_t buttonState, uint32_t options);
+extern IOHIDEventRef IOHIDEventCreateGenericGestureEvent(CFAllocatorRef allocator, uint64_t timeStamp,
+    uint32_t gestureType, uint32_t options);
+extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFIndex value);
+extern void IOHIDEventSetPhase(IOHIDEventRef event, uint16_t phase);
 extern IOHIDEventRef IOHIDEventCreateScrollEvent(CFAllocatorRef allocator, uint64_t timeStamp,
     double x, double y, double z, uint32_t options);
 
@@ -136,6 +144,7 @@ struct server_device {
 	bool active;
 	int client_fd;
 	uint32_t device_id;
+	bool pen;
 	uint32_t caps;
 	struct server_vsvc keyboard;
 	struct server_vsvc mouse;
@@ -321,6 +330,41 @@ server_destroy_device(struct server_device *d)
 	d->caps = 0;
 }
 
+/*
+ * The Xiaomi Smart Pen says its two buttons as Page Up and Page Down of a keyboard with a mouse. Registered as
+ * those it would hide the keyboard on the screen, so it is neither: each press is the double tap of an Apple
+ * Pencil, sent as the pen that draws. The event server gives that to the window that has asked for them, and
+ * drops a gesture without a phase.
+ */
+#define PEN_PRODUCT             "Xiaomi Smart Pen"
+#define GESTURE_TAP             0
+#define FIELD_GESTURE_TAP_COUNT 0x270001
+#define PHASE_ENDED             4
+
+static bool
+is_pen(const char *product)
+{
+	return strcmp(product, PEN_PRODUCT) == 0;
+}
+
+static void
+send_pencil_double_tap(void)
+{
+	IOHIDServiceClientRef (*service_of_pen)(void) = (IOHIDServiceClientRef (*)(void))dlsym(RTLD_DEFAULT, "hakios_pen_service");
+	IOHIDServiceClientRef service = service_of_pen != NULL ? service_of_pen() : NULL;
+	IOHIDEventRef event = service != NULL ?
+	    IOHIDEventCreateGenericGestureEvent(kCFAllocatorDefault, mach_absolute_time(), GESTURE_TAP, 0) : NULL;
+	Boolean sent = false;
+
+	if (event != NULL) {
+		IOHIDEventSetIntegerValue(event, FIELD_GESTURE_TAP_COUNT, 2);
+		IOHIDEventSetPhase(event, PHASE_ENDED);
+		sent = IOHIDVirtualServiceClientDispatchEvent(service, event);
+		CFRelease(event);
+	}
+	fprintf(stderr, "bt-hid: pencil double tap: service %d, sent %d\n", service != NULL, sent);
+}
+
 static struct server_device *
 server_find_device(int client_fd, uint32_t device_id)
 {
@@ -356,10 +400,11 @@ server_handle_msg(IOHIDEventSystemClientRef client, int client_fd, const struct 
 		d->client_fd = client_fd;
 		d->device_id = msg->device_id;
 		d->caps = msg->caps;
-		if ((msg->caps & (BT_HID_CAP_KEYBOARD | BT_HID_CAP_CONSUMER)) != 0) {
+		d->pen = is_pen(msg->product);
+		if (!d->pen && (msg->caps & (BT_HID_CAP_KEYBOARD | BT_HID_CAP_CONSUMER)) != 0) {
 			server_create_vsvc(client, &d->keyboard, msg, false);
 		}
-		if ((msg->caps & BT_HID_CAP_MOUSE) != 0) {
+		if (!d->pen && (msg->caps & BT_HID_CAP_MOUSE) != 0) {
 			server_create_vsvc(client, &d->mouse, msg, true);
 		}
 		fprintf(stderr, "bt-hid: registered virtual HID device id=%u caps=%#x product=\"%s\" kbd=%d mouse=%d\n",
@@ -377,6 +422,13 @@ server_handle_msg(IOHIDEventSystemClientRef client, int client_fd, const struct 
 		IOHIDServiceClientRef target = NULL;
 
 		if (d == NULL) {
+			return;
+		}
+		if (d->pen) {
+			if (msg->event.type == BT_HID_EVT_KEY && msg->event.down != 0) {
+				fprintf(stderr, "bt-hid: pen button %#x\n", msg->event.usage);
+				send_pencil_double_tap();
+			}
 			return;
 		}
 		if (msg->event.type == BT_HID_EVT_KEY && d->keyboard.service != NULL) {
@@ -1090,11 +1142,210 @@ static const struct {
 	{ (const void *)hook_set_property, (const void *)IOHIDUserDeviceSetProperty },
 };
 
+/*
+ * BTLEServer makes an input device of a peripheral only over an encrypted link, and leaves asking for one to the
+ * peripheral: one that never asks (the Xiaomi Smart Pen) is connected, and nothing comes of it. A HID host is to ask by
+ * itself (HID over GATT profile, 5.1), as Android does. So the start of the HID service waits for a pairing.
+ */
+#define PAIR_LOOK_NS    (250 * NSEC_PER_MSEC)
+#define PAIR_LOOKS      120             /* 30 s: the user may have to agree */
+#define PAIRED_LOOKS    12              /* paired before: the link is about to be encrypted by itself */
+#define CB_CONNECTED    2
+
+static void (*original_hid_start)(id self, SEL selector);
+static const char pair_key;
+
+struct pair_wait {
+	id service, peripheral;
+	unsigned looks, limit;
+};
+
+static id
+send_id(id object, const char *selector)
+{
+	return object == NULL ? NULL : ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName(selector));
+}
+
+static bool
+send_bool(id object, const char *selector)
+{
+	return object != NULL && ((BOOL (*)(id, SEL))objc_msgSend)(object, sel_registerName(selector));
+}
+
+static void
+pair_look(void *context)
+{
+	struct pair_wait *w = context;
+	bool encrypted = send_bool(w->peripheral, "isLinkEncrypted");
+	long state = ((long (*)(id, SEL))objc_msgSend)(w->peripheral, sel_registerName("state"));
+
+	if (!encrypted && state == CB_CONNECTED && ++w->looks < w->limit) {
+		dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, PAIR_LOOK_NS), dispatch_get_main_queue(), w, pair_look);
+		return;
+	}
+	fprintf(stderr, "bt-hid: the link is %s after %u looks, state %ld\n", encrypted ? "encrypted" : "not encrypted",
+	    w->looks, state);
+	objc_setAssociatedObject(w->service, &pair_key, NULL, OBJC_ASSOCIATION_ASSIGN);
+	if (state == CB_CONNECTED) {
+		original_hid_start(w->service, sel_registerName("start"));
+	}
+	send_id(w->service, "release");
+	send_id(w->peripheral, "release");
+	free(w);
+}
+
+/* asked for by us, and nothing to compare or to type: agreed to; anything else is left to whoever can show it */
+static void
+pair_requested(__unused id self, __unused SEL selector, id agent, id peer, long type, id passkey)
+{
+	fprintf(stderr, "bt-hid: pairing asks for type %ld, passkey %s\n", type, passkey != NULL ? "yes" : "no");
+	if (passkey == NULL) {
+		((void (*)(id, SEL, id, long, BOOL, id))objc_msgSend)(agent,
+		    sel_registerName("respondToPairingRequest:type:accept:data:"), peer, type, YES, NULL);
+	}
+}
+
+static void
+pair_completed(__unused id self, __unused SEL selector, __unused id agent, __unused id peer)
+{
+	fprintf(stderr, "bt-hid: paired\n");
+}
+
+static void
+pair_failed(__unused id self, __unused SEL selector, __unused id agent, __unused id peer, id error)
+{
+	fprintf(stderr, "bt-hid: pairing failed, error %ld\n",
+	    error != NULL ? ((long (*)(id, SEL))objc_msgSend)(error, sel_registerName("code")) : 0L);
+}
+
+static id
+pair_delegate(void)
+{
+	static id delegate;
+
+	if (delegate == NULL) {
+		Class class = objc_allocateClassPair(objc_getClass("NSObject"), "HakiosPairingDelegate", 0);
+		Protocol *protocol = objc_getProtocol("CBPairingAgentDelegate");
+
+		if (class == NULL) {
+			return NULL;
+		}
+		if (protocol != NULL) {
+			class_addProtocol(class, protocol);
+		}
+		class_addMethod(class, sel_registerName("pairingAgent:peerDidRequestPairing:type:passkey:"), (IMP)pair_requested, "v@:@@q@");
+		class_addMethod(class, sel_registerName("pairingAgent:peerDidCompletePairing:"), (IMP)pair_completed, "v@:@@");
+		class_addMethod(class, sel_registerName("pairingAgent:peerDidFailToCompletePairing:error:"), (IMP)pair_failed, "v@:@@@");
+		objc_registerClassPair(class);
+		delegate = send_id(send_id((id)class, "alloc"), "init");
+	}
+	return delegate;
+}
+
+static void
+hid_start(id self, SEL selector)
+{
+	id peripheral = send_id(self, "peripheral");
+
+	if (peripheral == NULL || send_bool(peripheral, "isLinkEncrypted")) {
+		original_hid_start(self, selector);
+		return;
+	}
+	if (objc_getAssociatedObject(self, &pair_key) != NULL) {
+		return;                 /* waiting already */
+	}
+	id connections = send_id((id)objc_getClass("ConnectionManager"), "instance");
+	id agent = send_id(send_id(connections, "centralManager"), "sharedPairingAgent");
+
+	if (agent == NULL) {
+		fprintf(stderr, "bt-hid: no pairing agent\n");
+		original_hid_start(self, selector);
+		return;
+	}
+	bool paired = ((BOOL (*)(id, SEL, id))objc_msgSend)(agent, sel_registerName("isPeerPaired:"), peripheral);
+	struct pair_wait *w = calloc(1, sizeof(*w));
+
+	if (w == NULL) {
+		return;
+	}
+	w->service = send_id(self, "retain");
+	w->peripheral = send_id(peripheral, "retain");
+	w->limit = paired ? PAIRED_LOOKS : PAIR_LOOKS;
+	objc_setAssociatedObject(self, &pair_key, peripheral, OBJC_ASSOCIATION_ASSIGN);
+	fprintf(stderr, "bt-hid: an input device without encryption, paired %d\n", paired);
+	if (!paired) {
+		if (send_id(agent, "delegate") == NULL) {
+			((void (*)(id, SEL, id))objc_msgSend)(agent, sel_registerName("setDelegate:"), pair_delegate());
+		}
+		((void (*)(id, SEL, id))objc_msgSend)(agent, sel_registerName("pairPeer:"), peripheral);
+	}
+	dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, PAIR_LOOK_NS), dispatch_get_main_queue(), w, pair_look);
+}
+
+/*
+ * The battery service of a pen, if it has one: the level goes to SpringBoard (components/pencil/sb_pencil.m), as the
+ * percentage + 1; the level itself is still iPadOS's to keep.
+ */
+static void (*original_battery_value)(id self, SEL selector, id peripheral, id characteristic, id error);
+
+static void
+battery_value(id self, SEL selector, id peripheral, id characteristic, id error)
+{
+	id value = send_id(characteristic, "value"), name = send_id(peripheral, "name");
+	const char *product = name != NULL ? ((const char *(*)(id, SEL))objc_msgSend)(name, sel_registerName("UTF8String")) : NULL;
+
+	original_battery_value(self, selector, peripheral, characteristic, error);
+	if (characteristic == send_id(self, "batteryLevelCharacteristic") && value != NULL && product != NULL && is_pen(product) &&
+	    ((unsigned long (*)(id, SEL))objc_msgSend)(value, sel_registerName("length")) > 0) {
+		uint8_t level = *((const uint8_t *(*)(id, SEL))objc_msgSend)(value, sel_registerName("bytes"));
+		static int token = NOTIFY_TOKEN_INVALID;
+
+		fprintf(stderr, "bt-hid: pen battery %u%%\n", level);
+		if (level <= 100 && (token != NOTIFY_TOKEN_INVALID ||
+		    notify_register_check("com.hakios.pen.battery", &token) == NOTIFY_STATUS_OK)) {
+			notify_set_state(token, level + 1u);
+			notify_post("com.hakios.pen.battery");
+		}
+	}
+}
+
+static void
+battery_init(void)
+{
+	Class class = objc_getClass("BatteryClientService");
+	Method value = class != NULL ? class_getInstanceMethod(class,
+	    sel_registerName("peripheral:didUpdateValueForCharacteristic:error:")) : NULL;
+
+	if (value != NULL) {
+		original_battery_value = (void (*)(id, SEL, id, id, id))method_setImplementation(value, (IMP)battery_value);
+	}
+	fprintf(stderr, "bt-hid: the battery of a pen is %s\n", value != NULL ? "looked for" : "not looked for");
+}
+
+static void
+pair_init(void)
+{
+	Class class = objc_getClass("HIDService");
+	Method start = class != NULL ? class_getInstanceMethod(class, sel_registerName("start")) : NULL;
+
+	if (start == NULL) {
+		fprintf(stderr, "bt-hid: no HIDService to look after\n");
+		return;
+	}
+	original_hid_start = (void (*)(id, SEL))method_setImplementation(start, (IMP)hid_start);
+	fprintf(stderr, "bt-hid: input devices are paired before they start\n");
+}
+
 __attribute__((constructor))
 static void
 bt_hid_init(void)
 {
 	const char *prog = getprogname();
+
+	if (prog != NULL && strcmp(prog, "BTLEServer") == 0) {
+		pair_init();
+		battery_init();
+	}
 
 	if (prog != NULL && strcmp(prog, "backboardd") == 0) {
 		pthread_t tid;

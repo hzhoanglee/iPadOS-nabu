@@ -1408,6 +1408,13 @@ sync_hid_mouse(IOHIDEventSystemClientRef client, dispatch_queue_t queue,
 
 static IOHIDServiceClientRef pen_service;
 
+/* for the Bluetooth side of a pen, its buttons (bt_hid.c, in this process too) */
+__attribute__((visibility("default"))) IOHIDServiceClientRef
+hakios_pen_service(void)
+{
+	return __atomic_load_n(&pen_service, __ATOMIC_ACQUIRE);
+}
+
 /* Apart from the touch screen: a pen the event server does not take must not hold the fingers up. */
 static void *
 pen_start(void *client)

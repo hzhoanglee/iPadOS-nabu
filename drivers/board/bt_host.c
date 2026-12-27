@@ -1016,12 +1016,52 @@ tx_worker(__unused void *parameter, __unused wait_result_t result)
 	carry_tx(true);
 }
 
+/*
+ * Boot-arg bt_near=1: the low energy devices within a hand's breadth or so (-62 dBm), each kind of report of each once:
+ * type (0 to be connected to, 1 to one host only, 4 an answer to a scan), address and what it says of itself. To find out
+ * why a pen or a keyboard is not listed.
+ */
+#define BT_NEAR_DBM     (-62)
+static uint32_t bt_near;
+
+static void
+trace_near(const uint8_t *p, unsigned length)
+{
+	static struct { uint8_t type, address[6]; } seen[96];
+	static unsigned count;
+
+	if (length < 15 || p[0] != 4 || p[1] != 0x3e || p[3] != 2 || p[4] != 1) {
+		return;
+	}
+	unsigned data = p[13];
+	if (15 + data > length || (int8_t)p[14 + data] < BT_NEAR_DBM) {
+		return;
+	}
+	for (unsigned i = 0; i < count; i++) {
+		if (seen[i].type == p[5] && !memcmp(seen[i].address, p + 7, 6)) {
+			return;
+		}
+	}
+	if (count == sizeof(seen) / sizeof(seen[0])) {
+		return;
+	}
+	seen[count].type = p[5];
+	memcpy(seen[count++].address, p + 7, 6);
+	char hex[3 * 31 + 1] = "";
+	for (unsigned i = 0; i < data && i < 31; i++) {
+		snprintf(hex + 3 * i, 4, "%02x ", p[14 + i]);
+	}
+	say("bt-near: type %u %s %02x:%02x:%02x:%02x:%02x:%02x %d dBm: %s\n", p[5], p[6] ? "random" : "public",
+	    p[12], p[11], p[10], p[9], p[8], p[7], (int8_t)p[14 + data], hex);
+}
+
 static void
 carry(__unused void *parameter, __unused wait_result_t result)
 {
 	bool scan_logged = false, split = false, idle = false;
 	thread_t thread;
 
+	PE_parse_boot_argn("bt_near", &bt_near, sizeof(bt_near));
 	if (quirks & BT_Q_SPLIT_IO) {
 		split = kernel_thread_start(tx_worker, NULL, &thread) == KERN_SUCCESS;
 		if (split) {
@@ -1052,6 +1092,9 @@ carry(__unused void *parameter, __unused wait_result_t result)
 			trace_h4(BT_TRACE_UART_RX, from_controller, (unsigned)length,
 			    queued ? "queued" : rewritten == 0 ? "filtered" : "dropped",
 			    rewritten != 0 && !queued ? ENOBUFS : 0);
+			if (bt_near) {
+				trace_near(from_controller, (unsigned)length);
+			}
 			if (queued && !scan_logged && bt_scan_report(from_controller, rewritten)) {
 				scan_logged = true;
 				say("bt-darwin: scan result from controller queued for bluetoothd\n");

@@ -8,6 +8,7 @@ Developer tools used by the build, `make check` and CI. User-facing helpers are 
 | `bootargs.py` | Generates the [boot argument reference](../Documentation/boot-args.md) from the kernel sources (`make docs`) |
 | `apfs/` | Creates and inspects the APFS images used by the port |
 | `mk-nt36523-fw.py` | Generates the touch firmware header from your own tablet's firmware |
+| `pen-fw-from-boot.py` | Takes the touch controller's pen firmware out of your own Android boot image |
 | `stage-wcn3990-fw.py` | Stages the modem (MSS) and WLAN firmware into an image root |
 | `dsudata-lp-id.py` | Computes the identity of a DSU's LP metadata ([DSU data volume](../Documentation/dsudata.md)) |
 | `identity.py` | Creates and keeps a tablet's identity seed (serial numbers, ECID, addresses) |

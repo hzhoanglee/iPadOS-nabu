@@ -149,6 +149,13 @@ static struct { bool down; uint32_t x, y; } contact[10];
 #define NT_PEN_CONTACT 9
 static struct { bool near, down; uint32_t x, y, packed, peak; } pen;
 static uint32_t pen_enabled = 1;
+/*
+ * The pen's steps for one of the fingers': two (Xiaomi's novatek,wgp-stylus), but eight with
+ * novatek_nt36523_k82_fw01_pen.bin, the firmware that Android kernels with "pen_update" load for the
+ * second generation Smart Pen (tools/pen-fw-from-boot.py).
+ */
+#define NT_PEN_FIRMWARE 0x35
+static uint32_t pen_steps = 2;
 /* contacts that were on the glass with the pen near (the hand that holds it): ignored until they lift */
 static uint16_t muted;
 static unsigned pen_lines, pen_odd_lines, pen_strokes;
@@ -394,8 +401,9 @@ nt_fw_info(void)
         max_y = (uint32_t)info[6] << 8 | info[7];
         if (!max_x || !max_y || max_x > 4095 || max_y > 4095) { return false; }
         if (!nt_read(NT_EVENT + 0x9a, project, 2) || !nt_page(NT_EVENT)) { return false; }
-        printf("nt36523: firmware %#x type %#x, project %#x, range %ux%u\n",
-            info[0], info[13], project[0] | project[1] << 8, max_x, max_y);
+        pen_steps = info[0] == NT_PEN_FIRMWARE ? 8 : 2;
+        printf("nt36523: firmware %#x type %#x, project %#x, range %ux%u, pen %ux\n",
+            info[0], info[13], project[0] | project[1] << 8, max_x, max_y, pen_steps);
         return true;
     }
     printf("nt36523: invalid firmware information\n");
@@ -486,7 +494,7 @@ nt_report(const uint8_t *d)
 /*
  * The pen's part of a report, laid out as in Linux's nvt_ts_work_func: format, X, Y, pressure (16 bits
  * each, high byte first), tilt X, tilt Y, distance (16 bits), buttons, battery, checksum. Positions have
- * twice the fingers' resolution (Xiaomi's novatek,wgp-stylus). Xiaomi's driver does not look at the
+ * pen_steps times the fingers' resolution. Xiaomi's driver does not look at the
  * checksum, so a wrong one is only told about.
  */
 static void
@@ -509,9 +517,9 @@ nt_pen_report(const uint8_t *p)
     }
     uint32_t x = (uint32_t)p[1] << 8 | p[2], y = (uint32_t)p[3] << 8 | p[4];
     uint32_t pressure = (uint32_t)p[5] << 8 | p[6], distance = (uint32_t)p[9] << 8 | p[10];
-    if (x > max_x * 2 || y > max_y * 2) { return; }
-    x = x * 65535 / (max_x * 2);
-    y = y * 65535 / (max_y * 2);
+    if (x > max_x * pen_steps || y > max_y * pen_steps) { return; }
+    x = (uint32_t)((uint64_t)x * 65535 / (max_x * pen_steps));
+    y = (uint32_t)((uint64_t)y * 65535 / (max_y * pen_steps));
     if (flip & 1) { x = 65535 - x; }
     if (flip & 2) { y = 65535 - y; }
     int tilt_x = (int8_t)p[7], tilt_y = (int8_t)p[8];

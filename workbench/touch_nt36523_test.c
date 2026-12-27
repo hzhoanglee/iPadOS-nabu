@@ -272,6 +272,24 @@ pen_as_finger(void)
     flip = 0;
 }
 
+/* The pen firmware's grid is four times as fine as the older one's; which it is comes from its version. */
+static void
+pen_firmware(void)
+{
+    setup(false); flip = 0; posts = 0; pen_enabled = 1;
+    uint8_t d[79];
+    assert(nt_fw_info() && pen_steps == 2);
+    memory[0x2fe78] = 0x35; memory[0x2fe79] = 0xca;
+    assert(nt_fw_info() && pen_steps == 8 && max_x == 1600 && max_y == 2560);
+    pen_frame(d, 1, 6400, 10240, 700, 0);
+    assert(nt_frame(d) && posts == 1 && events[0].x == 32767 && events[0].y == 32767);
+    pen_frame(d, 1, 12800, 20480, 700, 0);
+    assert(nt_frame(d) && posts == 2 && events[1].x == 65535 && events[1].y == 65535);
+    pen_frame(d, 1, 12801, 0, 700, 0); assert(nt_frame(d) && posts == 2 && pen.down);
+    nt_release(); assert(posts == 3 && !pen.near);
+    memory[0x2fe78] = 0x42; memory[0x2fe79] = 0xbd; assert(nt_fw_info() && pen_steps == 2);
+}
+
 static void
 pen_reports(void)
 {
@@ -336,7 +354,7 @@ main(int argc, char **argv)
         { "boot_model", boot_model }, { "cascade_model", cascade_model }, { "retries", retries },
         { "timeout_model", timeout_model }, { "bad_inputs", bad_inputs }, { "reports", reports },
         { "wiring_and_gates", wiring_and_gates }, { "polling_and_game", polling_and_game },
-        { "pen_reports", pen_reports }, { "pen_as_finger", pen_as_finger },
+        { "pen_reports", pen_reports }, { "pen_as_finger", pen_as_finger }, { "pen_firmware", pen_firmware },
     };
     for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); i++) {
         if (argc == 1) { puts(cases[i].name); }

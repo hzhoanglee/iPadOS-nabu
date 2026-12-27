@@ -158,6 +158,16 @@ with its pressure and tilt and reaches iPadOS as a Pencil (`send_pen()` in `user
 Contacts on the glass are ignored while the pen is near, until they lift. `touch_pen=2` posts the tip as a
 finger, `touch_pen=0` turns the pen off. Tried with a Dell PN7522W.
 
+Xiaomi's second generation Smart Pen needs the controller's pen firmware (version 0x35, which Android kernels
+with `pen_update` load): with the older one its lines are off near the edges. The driver knows it by its version
+and takes the pen's position in eighths of a touch step instead of halves. It is not in this repository; take it
+from the Android boot image of your own tablet, then build the kernel with it:
+
+```bash
+python3 tools/pen-fw-from-boot.py boot.img pen-fw.bin
+export TOUCH_FW=$PWD/pen-fw.bin
+```
+
 `workbench/touch_nt36523_test.c` compiles the driver against a paged SPI chip model with synthetic
 firmware. It checks hardware CRC setup, chunked SRAM writes, cascade completion, retries,
 firmware validation, report checksums, contact transitions, recovery markers and tiled pin addresses.

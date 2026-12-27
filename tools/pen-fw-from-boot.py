@@ -3,7 +3,7 @@
 
 Android kernels for nabu with the "pen_update" option carry novatek_nt36523_k82_fw01_pen.bin (version 0x35) next
 to the older novatek_nt36523_k82_fw01.bin. With it the controller also places the second generation Smart Pen
-right up to the edges of the screen. Build the kernel with TOUCH_FW=OUT.bin. The file stays yours: do not commit it."""
+right up to the edges of the screen. Build the kernel with PEN_FW=OUT.bin. The file stays yours: do not commit it."""
 import struct
 import sys
 import zlib

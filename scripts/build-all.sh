@@ -30,6 +30,7 @@ Environment variables:
   IOS              Working directory for IPSW and extracted Darwin files (default: ../ios27)
   XNU_SRC          Assembled XNU source tree (default: ../xnu-12377-hakios)
   TOUCH_FW         Path to novatek_nt36523_k82_fw01.bin (optional; stubbed if omitted)
+  PEN_FW           Path to the pen firmware, from tools/pen-fw-from-boot.py (optional)
   TOOLCHAIN        cctools (default if theos exists) or llvm
   WALLPAPER        Wallpaper selection for mkimage26.py (default: os)
   JB               Bootstrap prefix (default for --with-jb: repository cache)
@@ -103,6 +104,10 @@ if [ "$DO_KERNEL" -eq 1 ]; then
 	if [ -n "${TOUCH_FW:-}" ]; then
 		[ -s "$TOUCH_FW" ] || { echo "build-all.sh: TOUCH_FW not found: $TOUCH_FW" >&2; exit 1; }
 		python3 "$REPO/tools/mk-nt36523-fw.py" "$TOUCH_FW" "$XNU_SRC/bsd/dev/board/nt36523_fw.h"
+	fi
+	if [ -n "${PEN_FW:-}" ]; then
+		[ -s "$PEN_FW" ] || { echo "build-all.sh: PEN_FW not found: $PEN_FW" >&2; exit 1; }
+		python3 "$REPO/tools/mk-nt36523-fw.py" "$PEN_FW" "$XNU_SRC/bsd/dev/board/nt36523_pen_fw.h" pen
 	fi
 	"$REPO/kernel/build.sh" "-j$JOBS"
 fi

@@ -155,7 +155,8 @@ be missed. Recovery reloads RAM after ESD or repeated watchdog/error frames, wit
 
 An active pen of the WGP protocol comes in the same report, after the fingers. It is posted
 with its pressure and tilt and reaches iPadOS as a Pencil (`send_pen()` in `userland/userland/src/inject.c`).
-Contacts on the glass are ignored while the pen is near, until they lift. `touch_pen=2` posts the tip as a
+Contacts on the glass are ignored while the pen draws or moves over it, and until they lift; a pen that lies still
+for a second, or hangs at the side of the tablet, does not keep fingers out. `touch_pen=2` posts the tip as a
 finger, `touch_pen=0` turns the pen off. Tried with a Dell PN7522W.
 
 Xiaomi's second generation Smart Pen needs the controller's pen firmware (version 0x35, which Android kernels
@@ -165,8 +166,12 @@ from the Android boot image of your own tablet, then build the kernel with it:
 
 ```bash
 python3 tools/pen-fw-from-boot.py boot.img pen-fw.bin
-export TOUCH_FW=$PWD/pen-fw.bin
+export TOUCH_FW=$PWD/firmware/nabu/novatek_nt36523_k82_fw01.bin PEN_FW=$PWD/pen-fw.bin
 ```
+
+Then run `scripts/build-all.sh --kernel --boot-img`. Do not give the pen firmware as `TOUCH_FW`: it resets itself after some 30 seconds without
+a contact, whatever it is told and however often it is read. So the driver starts with the usual firmware, loads the
+pen's when a pen is used (about a third of a second), and goes back when that one resets itself or the screen was off.
 
 `workbench/touch_nt36523_test.c` compiles the driver against a paged SPI chip model with synthetic
 firmware. It checks hardware CRC setup, chunked SRAM writes, cascade completion, retries,

@@ -54,7 +54,7 @@ source "$KERNEL_DIR/UPSTREAM"
 log() { echo "${0##*/}: $*"; }
 die() { echo "${0##*/}: $*" >&2; exit 1; }
 
-TREE_EXCLUDES=(/BUILD/ /bsd/dev/board/nt36523_fw.h /bsd/dev/board/board_table.h '*.orig' '*.rej')
+TREE_EXCLUDES=(/BUILD/ /bsd/dev/board/nt36523_fw.h /bsd/dev/board/nt36523_pen_fw.h /bsd/dev/board/board_table.h '*.orig' '*.rej')
 
 tree_excludes() {
 	mkdir -p "$1/.git/info"

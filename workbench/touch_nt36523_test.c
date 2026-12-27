@@ -232,6 +232,8 @@ pen_as_finger(void)
     d[0] = (2 << 3) | 1; d[1] = 50; d[2] = 80;
     memset(d + 65, 0xff, 14); checksum(d);
     assert(nt_frame(d) && posts == 1 && events[0].type == HAKIOS_TOUCH_DOWN && events[0].id == 1);
+    pen_frame(d, 1, 1500, 2560, 0, 1);
+    assert(nt_frame(d) && posts == 1 && pen.near && !pen.used);
     pen_frame(d, 1, 1600, 2560, 0, 1);
     assert(nt_frame(d) && posts == 2 && events[1].type == HAKIOS_TOUCH_UP && events[1].id == 1);
     assert(pen.near && !pen.down && nt_poll_interval_us() == 1000);
@@ -272,9 +274,30 @@ pen_as_finger(void)
     flip = 0;
 }
 
+/* A pen left on the tablet: near, never used, and fingers go on; one that was used gives them back a second later. */
+static void
+pen_parked(void)
+{
+    setup(false); max_x = 1600; max_y = 2560; flip = 0; posts = 0; pen_enabled = 1; pen_firmware = false;
+    uint8_t d[79] = { 0 };
+    pen_frame(d, 1, 100, 100, 0, 1);
+    for (unsigned i = 0; i < 5; i++) { assert(nt_frame(d) && pen.near && !pen.used && !nt_firmware_due(false)); }
+    pen_frame(d, 1, 104, 98, 0, 1); assert(nt_frame(d) && !pen.used);
+    d[0] = (1 << 3) | 1; d[1] = 50; d[2] = 80; checksum(d);
+    assert(nt_frame(d) && posts == 1 && events[0].type == HAKIOS_TOUCH_DOWN);
+    d[0] = 0; checksum(d); assert(nt_frame(d) && posts == 2 && events[1].type == HAKIOS_TOUCH_UP);
+    pen_frame(d, 1, 400, 100, 0, 1); assert(nt_frame(d) && pen.used);
+    d[0] = (1 << 3) | 1; checksum(d); assert(nt_frame(d) && posts == 2 && muted == 1);
+    pen.moved_us -= NT_PEN_USED_US;
+    assert(nt_frame(d) && !pen.used && posts == 2 && muted == 1);      /* the resting palm stays ignored */
+    d[0] = 0; checksum(d); assert(nt_frame(d) && muted == 0);
+    d[0] = (1 << 3) | 1; checksum(d); assert(nt_frame(d) && posts == 3 && events[2].type == HAKIOS_TOUCH_DOWN);
+    nt_release(); assert(posts == 4);
+}
+
 /* The pen firmware's grid is four times as fine as the older one's; which it is comes from its version. */
 static void
-pen_firmware(void)
+pen_firmware_grid(void)
 {
     setup(false); flip = 0; posts = 0; pen_enabled = 1;
     uint8_t d[79];
@@ -324,6 +347,21 @@ polling_and_game(void)
     assert(nt_game_mode() && memory[0x2fe50] == 0x7a && memory[0x2fe51] == 1);
 }
 
+/* the pen firmware comes with the pen and goes with its own reset; without one in the build nothing changes */
+static void
+pen_switching(void)
+{
+    setup(false);
+    pen_enabled = 1; pen_firmware = false; pen.near = pen.used = false;
+    assert(!nt_firmware_due(false) && !nt_firmware_due(true));
+    pen.used = true;
+    assert(nt_firmware_due(false) == (NT36523_PEN_FW_LENGTH != 0) && !nt_firmware_due(true));
+    pen_firmware = true;
+    assert(!nt_firmware_due(false) && nt_firmware_due(true) == (NT36523_PEN_FW_LENGTH != 0));
+    pen_enabled = 2; assert(!nt_firmware_due(true));
+    pen_enabled = 1; pen_firmware = false; pen.near = pen.used = false;
+}
+
 static void
 wiring_and_gates(void)
 {
@@ -354,7 +392,7 @@ main(int argc, char **argv)
         { "boot_model", boot_model }, { "cascade_model", cascade_model }, { "retries", retries },
         { "timeout_model", timeout_model }, { "bad_inputs", bad_inputs }, { "reports", reports },
         { "wiring_and_gates", wiring_and_gates }, { "polling_and_game", polling_and_game },
-        { "pen_reports", pen_reports }, { "pen_as_finger", pen_as_finger }, { "pen_firmware", pen_firmware },
+        { "pen_reports", pen_reports }, { "pen_as_finger", pen_as_finger }, { "pen_firmware", pen_firmware_grid }, { "pen_switching", pen_switching }, { "pen_parked", pen_parked },
     };
     for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); i++) {
         if (argc == 1) { puts(cases[i].name); }

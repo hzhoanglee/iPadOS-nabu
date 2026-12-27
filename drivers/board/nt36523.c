@@ -25,6 +25,12 @@ static vm_offset_t tlmm, gcc, se;
 #include "log.h"
 #define printf hakios_say
 #include "nt36523_fw.h"
+#if __has_include("nt36523_pen_fw.h")
+#include "nt36523_pen_fw.h"
+#else
+#define NT36523_PEN_FW_LENGTH 0
+static const uint8_t nt36523_pen_fw[1];
+#endif
 
 static char sleep_event;
 static void
@@ -147,7 +153,12 @@ static struct { bool down; uint32_t x, y; } contact[10];
 #define NT_PEN_LEN     14
 #define NT_REPORT_LEN  (NT_FINGERS_LEN + NT_PEN_LEN)
 #define NT_PEN_CONTACT 9
-static struct { bool near, down; uint32_t x, y, packed, peak; } pen;
+static struct { bool near, down, used; uint32_t x, y, packed, peak, still_x, still_y; uint64_t moved_us; } pen;
+/* A pen that lies on the tablet or hangs at its side stays near for good: it keeps fingers out only while it is used,
+ * that is on the glass or moved by a hundredth of the screen in the last second. */
+#define NT_PEN_MOVED            655
+#define NT_PEN_USED_US          1000000
+static unsigned pen_used_lines;
 static uint32_t pen_enabled = 1;
 /*
  * The pen's steps for one of the fingers': two (Xiaomi's novatek,wgp-stylus), but eight with
@@ -427,7 +438,7 @@ nt_release(void)
         contact[i].down = false;
     }
     nt_pen_lift();
-    pen.near = false;
+    pen.near = pen.used = false;
     muted = 0;
 }
 
@@ -463,7 +474,7 @@ nt_report(const uint8_t *d)
         if (x > max_x || y > max_y) { continue; }
         id--;
         seen |= 1u << id;
-        if (pen.near) { muted |= 1u << id; }
+        if (pen.used) { muted |= 1u << id; }
         if ((active | muted) & (1u << id)) { continue; }
         active |= 1u << id;
         x = x * 65535 / max_x;
@@ -504,7 +515,7 @@ nt_pen_report(const uint8_t *p)
     if (p[0] == 0xff) {         /* no pen */
         if (pen.down) { nt_touch_activity(); }
         nt_pen_lift();
-        pen.near = false;
+        pen.near = pen.used = false;
         return;
     }
     if (p[0] != 1) {            /* 0xf0 is the pen's identity; 0 comes from a firmware without a pen */
@@ -537,7 +548,22 @@ nt_pen_report(const uint8_t *p)
                 sum ? "differs" : "ok");
         }
     }
-    if (near && !pen.near) {
+    bool used = false;
+    if (near) {
+        uint64_t now = now_us();
+        uint32_t dx = x > pen.still_x ? x - pen.still_x : pen.still_x - x;
+        uint32_t dy = y > pen.still_y ? y - pen.still_y : pen.still_y - y;
+        bool moved = pen.near && (dx > NT_PEN_MOVED || dy > NT_PEN_MOVED);
+        if (!pen.near) { pen.moved_us = 0; }
+        if (!pen.near || moved) { pen.still_x = x; pen.still_y = y; }
+        if (moved || down || pen.down) { pen.moved_us = now; }
+        used = pen.moved_us && now - pen.moved_us < NT_PEN_USED_US;
+        if (used != pen.used && pen_used_lines < 24) {
+            pen_used_lines++;
+            printf("nt36523: pen %s at %u %u: fingers are %s\n", used ? "used" : "still", x, y, used ? "ignored" : "taken");
+        }
+    }
+    if (used && !pen.used) {
         /* the hand that holds the pen is no touch: what it has on the glass lifts here */
         for (unsigned i = 0; i < 10; i++) {
             if (!contact[i].down) { continue; }
@@ -547,6 +573,7 @@ nt_pen_report(const uint8_t *p)
         }
     }
     pen.near = near;
+    pen.used = used;
     if (down && !pen.down) {
         nt_touch_activity();
         nt_pen_post(HAKIOS_TOUCH_DOWN, x, y, packed);
@@ -586,10 +613,27 @@ nt_recovery(const uint8_t *d)
     return esd ? 1 : watchdog ? 2 : 0;
 }
 
+/*
+ * The pen firmware resets itself after about 30 s without a contact, whatever it is told and however often it is
+ * read. So it runs only from a pen's first approach until that reset; the usual one, which sees a pen too, runs before
+ * and after.
+ */
+static bool pen_firmware;
+
 static bool
 nt_start(void)
 {
-    return nt_download(nt36523_fw, NT36523_FW_LENGTH) && nt_reset_state(0xa3) && nt_fw_info();
+    bool ok = pen_firmware ? nt_download(nt36523_pen_fw, NT36523_PEN_FW_LENGTH) :
+        nt_download(nt36523_fw, NT36523_FW_LENGTH);
+    return ok && nt_reset_state(0xa3) && nt_fw_info();
+}
+
+/* Whether the other firmware is due: the pen's when one comes near, the usual one when the pen's reset itself. */
+static bool
+nt_firmware_due(bool reset)
+{
+    if (!NT36523_PEN_FW_LENGTH || pen_enabled != 1) { return false; }
+    return pen_firmware ? reset : !reset && pen.used;
 }
 
 static uint32_t
@@ -624,6 +668,16 @@ nt_ready(void)
     return true;
 }
 
+static bool
+nt_switch(void)
+{
+    nt_release();
+    pen_firmware = !pen_firmware;
+    if (nt_ready()) { return true; }
+    pen_firmware = false;
+    return nt_ready();
+}
+
 static void
 nt_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -649,6 +703,7 @@ nt_thread(__unused void *parameter, __unused wait_result_t result)
                 (void)nt_byte(NT_EVENT + 0x50, 0x11);
             }
             hakios_display_wait_wake();
+            pen_firmware = false;
             if (!nt_ready()) {
                 printf("nt36523: wake re-init failed\n");
                 break;
@@ -663,7 +718,11 @@ nt_thread(__unused void *parameter, __unused wait_result_t result)
         bool ok = nt_read(NT_EVENT, d, sizeof(d));
         unsigned recovery = ok ? nt_recovery(d) : 0;
         watchdog = recovery == 2 ? watchdog + 1 : 0;
-        if (recovery == 1 || watchdog > 10 || (!ok && ++failures >= 125)) {
+        if (watchdog > 10 && nt_firmware_due(true)) {
+            if (!nt_switch()) { break; }
+            gpio_latch_falling(WIRED->interrupt);
+            watchdog = failures = good_frames = 0;
+        } else if (recovery == 1 || watchdog > 10 || (!ok && ++failures >= 125)) {
             if (recoveries < 4) {
                 printf("nt36523: %s: starting the controller again\n", recovery == 1 ? "its recovery frame" :
                     watchdog > 10 ? "its watchdog frames" : "the bus fails");
@@ -679,6 +738,11 @@ nt_thread(__unused void *parameter, __unused wait_result_t result)
                 good_frames = 0;
             }
             (void)nt_frame(d);
+            if (nt_firmware_due(false)) {
+                if (!nt_switch()) { break; }
+                gpio_latch_falling(WIRED->interrupt);
+                watchdog = failures = good_frames = 0;
+            }
         }
         nt36523_sleep_us(nt_poll_interval_us());
     }

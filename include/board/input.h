@@ -43,6 +43,8 @@
 /* Device IDs for HAKIOS_DEVICE_STATE (kept disjoint from HAKIOS_BUTTON_* 1..4 for older userland compatibility). */
 #define HAKIOS_DEV_KEYBOARD    101
 #define HAKIOS_DEV_MOUSE       102
+#define HAKIOS_DEV_PEN         103     /* the pen at the side where it charges; y = which sensors see it, a bit each */
+#define HAKIOS_DEV_PEN_CHARGE  104     /* x = 1 the pen is being charged; y = its level + 1, 0 not known */
 
 #define HAKIOS_BUTTON_LOCK     1       /* the side button */
 #define HAKIOS_BUTTON_VOLUME_UP 2

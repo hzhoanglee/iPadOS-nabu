@@ -173,6 +173,17 @@ Then run `scripts/build-all.sh --kernel --boot-img`. Do not give the pen firmwar
 a contact, whatever it is told and however often it is read. So the driver starts with the usual firmware, loads the
 pen's when a pen is used (about a third of a second), and goes back when that one resets itself or the screen was off.
 
+The Smart Pen's other half is Bluetooth: pair it in Settings. `darwin/userland/bt_hid.c` asks for the encrypted link the
+pen does not ask for, makes each press of its two buttons the double tap of a Pencil, and passes its battery level on.
+Two sensors in `drivers/board/buttons.c` see the pen at its side of the tablet, and SpringBoard shows Apple's own Pencil
+pill for it (`components/pencil/sb_pencil.m`).
+
+There the tablet can charge it, with `pen_charge=1`, or `pen_charge=N` for at most N seconds each time it is attached.
+It is off without the argument, and stops with a dark screen unless `pen_dark=1`. The rules are in
+`drivers/board/pen_charge.h`: the sequence of Xiaomi's `idtp9418.c`, and a stop at any fault of the chip, 48 degrees,
+400 mA, 10 V, no pen found in 10 seconds, checks more than 5 seconds late, or a full pen. After such a stop the pen has to
+be taken away and put back. `workbench/pen_charge_test.c` tries them against a model of the chip.
+
 `workbench/touch_nt36523_test.c` compiles the driver against a paged SPI chip model with synthetic
 firmware. It checks hardware CRC setup, chunked SRAM writes, cascade completion, retries,
 firmware validation, report checksums, contact transitions, recovery markers and tiled pin addresses.

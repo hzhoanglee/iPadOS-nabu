@@ -22,9 +22,12 @@ extern bool fake_display_dark;
 static struct spmi_peripheral pon_model, pin_model, other_model;
 static vm_offset_t hall_cfg_address;
 static uint32_t hall_cfg, hall_io;
+static vm_offset_t dock_io_address[2];
+static uint32_t dock_io[2];
 
 uint32_t hakios_test_rd(vm_offset_t address)
 {
+	for (unsigned i = 0; i < 2; i++) { if (dock_io_address[i] && address == dock_io_address[i]) return dock_io[i]; }
 	if (hall_cfg_address && address == hall_cfg_address) return hall_cfg;
 	if (hall_cfg_address && address == hall_cfg_address + 4) return hall_io;
 	return spmi_model_rd(address);
@@ -643,6 +646,27 @@ nabu_dark_sleep(void)
 }
 
 static void
+pen_dock(void)
+{
+	phone("nabu");
+	hall_tlmm = hakios_board()->pins.tlmm;
+	for (unsigned i = 0; i < 2; i++) { dock_io_address[i] = GPIO_IO(pen_dock_gpio[i]); dock_io[i] = 1; }
+	pen_dock_poll(); pen_dock_poll();
+	CHECK(posts() == 1 && posted[0].type == HAKIOS_DEVICE_STATE && posted[0].button == HAKIOS_DEV_PEN, "said once at the start");
+	dock_io[0] = 0; pen_dock_poll();
+	CHECK(posts() == 1, "not before it is seen twice");
+	dock_io[0] = 1; pen_dock_poll(); pen_dock_poll();
+	CHECK(posts() == 1, "a bounce is no pen");
+	dock_io[1] = 0; pen_dock_poll(); pen_dock_poll(); pen_dock_poll();
+	CHECK(posts() == 2, "attached at the other sensor, once");
+	dock_io[0] = 0; pen_dock_poll(); pen_dock_poll(); dock_io[1] = 1; pen_dock_poll(); pen_dock_poll();
+	CHECK(posts() == 2, "from one sensor to the other is the same pen");
+	dock_io[0] = 1; pen_dock_poll(); pen_dock_poll();
+	CHECK(posts() == 3, "taken off");
+	dock_io_address[0] = dock_io_address[1] = 0;
+}
+
+static void
 hall_edges(void)
 {
 	phone("nabu");
@@ -704,7 +728,7 @@ main(int argc, char **argv)
 		{ "unknown_board", unknown_board },
 		{ "rotate_volume_chord", rotate_volume_chord },
 		{ "nabu_dark_sleep", nabu_dark_sleep },
-		{ "hall_edges", hall_edges }, { "hall_gate", hall_gate },
+		{ "hall_edges", hall_edges }, { "pen_dock", pen_dock }, { "hall_gate", hall_gate },
 	};
 
 	if (argc < 2) {

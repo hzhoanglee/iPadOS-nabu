@@ -75,6 +75,9 @@ static vm_offset_t hall_tlmm;
 #define HAKIOS_TLMM hall_tlmm
 #include "tlmm.h"
 
+#include "i2c_gpio.h"
+#include "pen_charge.h"
+
 #define HALL_GPIO 9
 #define HALL_POLL_MS 20
 #define HALL_POLL_DARK_MS 250
@@ -102,11 +105,181 @@ hall_poll(void)
 	return false;
 }
 
+/*
+ * Where nabu's pen charges: two sensors, low with the pen's magnets at them (Linux idtp9418.c and nabu's device tree,
+ * pulled up). Either of them is a pen at the side; one look more, 20 ms later, has to agree.
+ */
+static const unsigned pen_dock_gpio[2] = { 101, 134 };
+static unsigned pen_docked;             /* for the charging thread */
+
+static void
+pen_dock_poll(void)
+{
+	static unsigned last, stable;
+	static bool known;
+	unsigned now = (gpio_get(pen_dock_gpio[0]) ? 0 : 1) | (gpio_get(pen_dock_gpio[1]) ? 0 : 2);
+
+	if (now != last || (known && now == stable)) {
+		last = now;
+		return;
+	}
+	if (!known || !now != !stable) {
+		printf("pen dock: %s (sensors %u)\n", now ? "attached" : "empty", now);
+		hakios_touch_post(HAKIOS_DEVICE_STATE, HAKIOS_DEV_PEN, now != 0, now);
+	}
+	known = true;
+	stable = now;
+	__atomic_store_n(&pen_docked, now, __ATOMIC_RELEASE);
+}
+
+/*
+ * The transmitter that charges the pen: an IDT P9418 at 0x3b of the serial engine 17's pins, supplied and switched on by
+ * two more (nabu's device tree, idtp9418@3b). The rules are pen_charge.h's, and it is off without a boot argument.
+ *
+ * pen_charge=1 charges the pen at the side of the tablet until it is full, pen_charge=N for at most N seconds each time.
+ *
+ * pen_dark=1 lets it go on with a dark screen.
+ */
+#define PEN_CHIP        0x3b
+#define PEN_BOOST_GPIO  47
+#define PEN_TX_GPIO     3
+#define PEN_INT_GPIO    95
+
+static uint32_t pen_dark;
+static struct i2c_gpio pen_bus = { .sda = 55, .scl = 56 };
+
+static bool
+pen_chip_transfer(uint16_t reg, uint8_t *in, const uint8_t *out, unsigned count)
+{
+	if (!i2c_gpio_take(&pen_bus)) {
+		return false;
+	}
+	i2c_gpio_start(&pen_bus);
+	bool ok = i2c_gpio_write(&pen_bus, PEN_CHIP << 1) && i2c_gpio_write(&pen_bus, (uint8_t)(reg >> 8)) &&
+	    i2c_gpio_write(&pen_bus, (uint8_t)reg);
+	if (ok && in != NULL) {
+		i2c_gpio_start(&pen_bus);
+		ok = i2c_gpio_write(&pen_bus, PEN_CHIP << 1 | 1);
+		for (unsigned i = 0; ok && i < count; i++) {
+			in[i] = i2c_gpio_read(&pen_bus, i + 1 < count);
+		}
+	}
+	for (unsigned i = 0; ok && out != NULL && i < count; i++) {
+		ok = i2c_gpio_write(&pen_bus, out[i]);
+	}
+	i2c_gpio_stop(&pen_bus);
+	ok = ok && !pen_bus.clock_timeout;
+	i2c_gpio_give_back(&pen_bus);
+	return ok;
+}
+
+static bool
+pen_chip_read(uint16_t reg, uint8_t *bytes, unsigned count)
+{
+	return pen_chip_transfer(reg, bytes, NULL, count);
+}
+
+static bool
+pen_chip_write(uint16_t reg, const uint8_t *bytes, unsigned count)
+{
+	return pen_chip_transfer(reg, NULL, bytes, count);
+}
+
+/* the supply before the switch, and the other way round */
+static void
+pen_chip_power(bool on)
+{
+	if (on) {
+		gpio_output(PEN_BOOST_GPIO, true, PULL_DOWN, 16);
+		gpio_output(PEN_TX_GPIO, true, PULL_NONE, 16);
+	} else {
+		gpio_output(PEN_TX_GPIO, false, PULL_NONE, 16);
+		gpio_output(PEN_BOOST_GPIO, false, PULL_DOWN, 16);
+	}
+}
+
+static bool
+pen_chip_interrupt(void)
+{
+	return !gpio_get(PEN_INT_GPIO);
+}
+
+static void
+pen_chip_sleep(unsigned ms)
+{
+	delay_for_interval(ms, NSEC_PER_MSEC);
+}
+
+static void
+pen_charge_thread(void *arg, __unused wait_result_t result)
+{
+	static const struct pen_charge_ops ops = {
+		pen_chip_read, pen_chip_write, pen_chip_power, pen_chip_interrupt, pen_chip_sleep,
+	};
+	static struct pen_charge pen = { .ops = &ops, .soc = 0xff };
+	enum pen_charge_state said = PEN_OFF;
+	unsigned told = 0;
+	uint64_t say_at = 0;
+
+	pen.session_ms = (uintptr_t)arg > 1 ? (uint64_t)(uintptr_t)arg * 1000 : 0;
+	for (;;) {
+		uint64_t now;
+		bool dark = hakios_display_dark();
+
+		absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+		now /= NSEC_PER_MSEC;
+		pen_charge_step(&pen, __atomic_load_n(&pen_docked, __ATOMIC_ACQUIRE) != 0, !dark || pen_dark != 0, now);
+		bool on = pen_charge_on(&pen);
+		if (pen.state != said) {
+			if (on) {
+				printf("pen charge: %s\n", pen.state == PEN_CHARGING ? "charging" : "looking for the pen");
+			} else {
+				printf("pen charge: off, %s; ept %#x, supplies %u %u, last %u mV %u mA %u degrees, late %llu ms\n",
+				    pen.reason != NULL ? pen.reason : "-", pen.ept, gpio_get(PEN_BOOST_GPIO), gpio_get(PEN_TX_GPIO),
+				    pen.vout, pen.iin, pen.temp, pen.late);
+			}
+			said = pen.state;
+			say_at = now + 1500;
+		} else if (pen.state == PEN_CHARGING && now >= say_at) {
+			printf("pen charge: %u mV %u mA %u degrees, pen %u%%, late %llu ms%s\n", pen.vout, pen.iin, pen.temp, pen.soc,
+			    pen.late, dark ? ", dark" : "");
+			say_at = now + 10000;
+		}
+		unsigned tell = pen.state == PEN_CHARGING ? 0x100 | (pen.soc <= 100 ? pen.soc + 1 : 0) : 0;
+		if (tell != told) {
+			hakios_touch_post(HAKIOS_DEVICE_STATE, HAKIOS_DEV_PEN_CHARGE, tell >> 8, tell & 0xff);
+			told = tell;
+		}
+		delay_for_interval(on && !dark ? HALL_POLL_MS : 100, NSEC_PER_MSEC);
+	}
+}
+
+static void
+pen_charge_init(void)
+{
+	uint32_t limit = 0;
+	thread_t thread;
+
+	if (!PE_parse_boot_argn("pen_charge", &limit, sizeof(limit)) || limit == 0) {
+		return;
+	}
+	(void)PE_parse_boot_argn("pen_dark", &pen_dark, sizeof(pen_dark));
+	printf("pen charge: allowed, %u s, dark %u; found cfg boost %#x switch %#x interrupt %#x bus %#x %#x\n", limit, pen_dark,
+	    rd(GPIO_CFG(PEN_BOOST_GPIO)), rd(GPIO_CFG(PEN_TX_GPIO)), rd(GPIO_CFG(PEN_INT_GPIO)), rd(GPIO_CFG(pen_bus.sda)),
+	    rd(GPIO_CFG(pen_bus.scl)));
+	pen_chip_power(false);
+	gpio_configure(PEN_INT_GPIO, 0, PULL_UP, 2, false);
+	if (kernel_thread_start(pen_charge_thread, (void *)(uintptr_t)limit, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+
 static void
 hall_thread(__unused void *arg, __unused wait_result_t result)
 {
 	for (;;) {
 		bool busy = hall_poll();
+		pen_dock_poll();
 		if (!busy && hakios_display_dark()) {
 			hakios_display_sleep_ms(HALL_POLL_DARK_MS);
 		} else {
@@ -145,6 +318,11 @@ hakios_hall_init(void)
 		return;
 	}
 	printf("hall: polling GPIO9 active-low, cfg %#x pull %u\n", cfg, cfg & 3u);
+	for (unsigned i = 0; i < 2; i++) {
+		printf("pen dock: GPIO%u cfg %#x before\n", pen_dock_gpio[i], rd(GPIO_CFG(pen_dock_gpio[i])));
+		gpio_configure(pen_dock_gpio[i], 0, PULL_UP, 2, false);
+	}
+	pen_charge_init();
 	if (kernel_thread_start(hall_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	} else {

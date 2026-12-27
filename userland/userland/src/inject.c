@@ -1415,6 +1415,22 @@ hakios_pen_service(void)
 	return __atomic_load_n(&pen_service, __ATOMIC_ACQUIRE);
 }
 
+/*
+ * The pen put at its side of the tablet or taken away, and how it charges there (0x100, and its level + 1):
+ * SpringBoard shows it (components/pencil).
+ */
+#define PEN_CHARGING    0x100
+
+static void
+say_pen(const char *name, int *token, uint64_t state)
+{
+	if (*token == NOTIFY_TOKEN_INVALID && notify_register_check(name, token) != NOTIFY_STATUS_OK) {
+		return;
+	}
+	notify_set_state(*token, state);
+	notify_post(name);
+}
+
 /* Apart from the touch screen: a pen the event server does not take must not hold the fingers up. */
 static void *
 pen_start(void *client)
@@ -1518,6 +1534,14 @@ input_thread(__unused void *arg)
 				sync_hid_keyboard(client, hid_queue, &keyboard, &keyboard_svc, t.x != 0);
 			} else if (t.finger == HAKIOS_DEV_MOUSE) {
 				sync_hid_mouse(client, hid_queue, &mouse, &mouse_svc, t.x != 0);
+			} else if (t.finger == HAKIOS_DEV_PEN) {
+				static int dock = NOTIFY_TOKEN_INVALID;
+
+				say_pen("com.hakios.pen.dock", &dock, t.x != 0);
+			} else if (t.finger == HAKIOS_DEV_PEN_CHARGE) {
+				static int charge = NOTIFY_TOKEN_INVALID;
+
+				say_pen("com.hakios.pen.charge", &charge, t.x != 0 ? PEN_CHARGING | (t.y & 0xff) : 0);
 			}
 		} else if (t.type == HAKIOS_KEY_DOWN || t.type == HAKIOS_KEY_UP) {
 			if (t.finger == HID_PAGE_CONSUMER) {
